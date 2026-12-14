@@ -185,8 +185,9 @@
   .me-line{min-height:1.75em;outline:none;position:relative;padding-left:0;}
   .me-line[data-type="bullet"]{padding-left:14px;}
   .me-line[data-type="bullet"]::before{content:"•";position:absolute;left:0;color:var(--text-secondary);}
-  .me-line[data-type="numbered"]{padding-left:22px;counter-increment:memo-num;}
-  .me-line[data-type="numbered"]::before{content:counter(memo-num)". ";position:absolute;left:0;color:var(--text-muted);}
+  .me-line[data-type="numbered"]{padding-left:22px;}
+  .me-line[data-type="check"]::before{cursor:pointer;}
+  .me-line[data-type="numbered"]::before{content:attr(data-n)". ";position:absolute;left:0;color:var(--text-muted);}
   .me-line[data-type="check"]{padding-left:20px;}
   .me-line[data-type="check"]::before{content:"☐";position:absolute;left:0;color:var(--text-secondary);}
   .me-line[data-type="check"].done::before{content:"☑";color:var(--success);}
@@ -246,11 +247,20 @@
   /* print */
   #print-area{display:none}
   @media print{
-    body *{visibility:hidden}
-    #print-area,#print-area *{visibility:visible}
-    #print-area{display:block;position:absolute;left:0;top:0;width:100%;padding:20px}
-    .nav,.topbar,.fab{display:none!important}
+    @page{size:A4;margin:12mm 10mm}
+    html,body{background:#fff!important;padding:0!important;margin:0!important;min-height:0!important;height:auto!important;overflow:visible!important}
+    body>*:not(#print-area){display:none!important}
+    #print-area{display:block!important;position:static;width:auto;padding:0;max-width:720px;margin:0 auto}
+    #print-area *{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+    #print-area .wrap{padding:0}
+    #print-area .card{box-shadow:none!important}
+    #print-area .item,#print-area .flight-card,#print-area .transit,#print-area .pa-head{break-inside:avoid;page-break-inside:avoid}
+    #print-area .day-head{break-after:avoid;page-break-after:avoid;break-inside:avoid;cursor:default}
+    #print-area a{color:inherit;text-decoration:none}
   }
+  .pa-head{padding:0 4px 10px;margin-bottom:6px;border-bottom:1.5px solid var(--border)}
+  .pa-title{font-size:20px;font-weight:900;color:var(--text-primary)}
+  .pa-sub{font-size:12px;color:var(--text-secondary);margin-top:3px}
 
   /* ── calendar range picker ── */
   .cal-wrap{background:var(--surface);border-radius:var(--radius-md);border:1.5px solid var(--border);overflow:hidden;margin:4px 0}
@@ -404,7 +414,23 @@ function fbUpdate(path,updates){
   saveData(); scheduleRender();
   if(db) ref(path).update(updates).catch(()=>{});
 }
-function fbRemove(path){ setDeep(DATA,path,null); saveData(); scheduleRender(); if(db) ref(path).remove().catch(()=>{}); }
+function fbRemove(path,opt){
+  if(!(opt&&opt.silent)){ const info=_pathInfo(path); if(info){ autoSnapshot('刪除'+info.label); logChange('刪除'+info.label,info.name); } }
+  setDeep(DATA,path,null); saveData(); scheduleRender(); if(db) ref(path).remove().catch(()=>{});
+}
+/* 由資料路徑判斷是哪一類資料（給修改紀錄用） */
+function _pathInfo(path){
+  const p=path.split('/'); if(p[1]&&p[1]!==ACTIVE) return null;
+  let v=DATA; for(const k of p){ v=v&&v[k]; }
+  const nm=v&&typeof v==='object'?(v.name||v.title||v.flightNo||v.label||v.text||''):'';
+  const lab=({flights:'班機',days:'天數',places:'收藏',todos:'待辦',memos:'備忘'})[p[0]];
+  if(lab&&p.length===3) return {label:lab,name:String(nm).slice(0,30)};
+  if(p[0]==='items'&&p.length===4) return {label:'行程項目',name:String(nm).slice(0,30)};
+  if(p[0]==='polls'&&p.length===3) return {label:'投票',name:String(nm).slice(0,30)};
+  if(p[0]==='polls'&&p[3]==='options') return {label:'投票選項',name:String(nm).slice(0,30)};
+  if(p[0]==='trips'&&p[2]==='splitbill'&&p[3]==='expenses'&&p.length===5) return {label:'分帳支出',name:String(nm).slice(0,30)};
+  return null;
+}
 
 /* ── Firebase 同步（含初始上傳 + 衝突解決） ── */
 let _fbListening=false, _conflictLocal=null, _conflictFb=null, _conflictDone=null, _badgeTimer=null;
@@ -429,35 +455,29 @@ function logChange(action,detail){
 /* ── 自動版本快照（30分鐘內同人合併為一筆，最多保留5份）── */
 function autoSnapshot(action){
   if(!ACTIVE||!db) return;
-  const now=Date.now(); const THIRTY=30*60*1000; const me=ME||'匿名';
-  // 先查最新一筆，判斷是否可合併
-  ref('snapshots/'+ACTIVE).orderByChild('at').limitToLast(1).once('value').then(s=>{
-    let mergeKey=null;
-    s.forEach(c=>{const v=c.val(); if(v.who===me&&now-v.at<THIRTY) mergeKey=c.key;});
-    if(mergeKey){
-      // 同人30分鐘內：只更新時間與動作標籤，保留最早的資料狀態
-      ref('snapshots/'+ACTIVE+'/'+mergeKey).update({at:now,action}).catch(()=>{});
-    } else {
-      // 新的 session：建立快照並修剪到5份
-      const snapData={};
-      ['trips','days','items','places','memos','todos','polls','flights'].forEach(k=>{
-        if(DATA[k]&&DATA[k][ACTIVE]) snapData[k]={[ACTIVE]:JSON.parse(JSON.stringify(DATA[k][ACTIVE]))};
-      });
-      ref('snapshots/'+ACTIVE+'/'+uid()).set({at:now,createdAt:now,who:me,action,data:snapData}).then(()=>{
-        ref('snapshots/'+ACTIVE).orderByChild('at').once('value').then(s2=>{
-          const keys=[];s2.forEach(c=>keys.push(c.key));
-          if(keys.length>5) keys.slice(0,keys.length-5).forEach(k=>ref('snapshots/'+ACTIVE+'/'+k).remove().catch(()=>{}));
-        }).catch(()=>{});
-      }).catch(()=>{});
-    }
-  }).catch(()=>{
-    // 讀取失敗時直接新建
-    const snapData={};
-    ['trips','days','items','places','memos','todos','polls','flights'].forEach(k=>{
-      if(DATA[k]&&DATA[k][ACTIVE]) snapData[k]={[ACTIVE]:JSON.parse(JSON.stringify(DATA[k][ACTIVE]))};
-    });
-    ref('snapshots/'+ACTIVE+'/'+uid()).set({at:now,createdAt:now,who:me,action,data:snapData}).catch(()=>{});
+  const now=Date.now(); const THIRTY=30*60*1000; const me=ME||'匿名'; const trip=ACTIVE;
+  // 立刻擷取「修改前」的資料（之前是查詢完才擷取，會抓到修改後的狀態）
+  const snapData={};
+  ['trips','days','items','places','memos','todos','polls','flights'].forEach(k=>{
+    if(DATA[k]&&DATA[k][trip]) snapData[k]={[trip]:JSON.parse(JSON.stringify(DATA[k][trip]))};
   });
+  const create=()=>ref('snapshots/'+trip+'/'+uid()).set({at:now,createdAt:now,who:me,action,data:snapData}).then(()=>{
+    ref('snapshots/'+trip).orderByChild('at').once('value').then(s2=>{
+      const keys=[];s2.forEach(c=>keys.push(c.key));
+      if(keys.length>5) keys.slice(0,keys.length-5).forEach(k=>ref('snapshots/'+trip+'/'+k).remove().catch(()=>{}));
+    }).catch(()=>{});
+  }).catch(()=>{});
+  ref('snapshots/'+trip).orderByChild('at').limitToLast(1).once('value').then(s=>{
+    let merge=null;
+    s.forEach(c=>{const v=c.val(); if(v&&v.who===me&&now-v.at<THIRTY) merge={k:c.key,v};});
+    if(merge){
+      // 同人 30 分鐘內：保留最早（修改前）的資料，更新時間並累積動作清單
+      const acts=String(merge.v.action||'').split('、').filter(Boolean);
+      const base=action.replace(/前的備份$/,'');
+      if(!acts.includes(base)) acts.push(base);
+      ref('snapshots/'+trip+'/'+merge.k).update({at:now,action:acts.slice(-4).join('、')}).catch(()=>{});
+    } else create();
+  }).catch(create);
 }
 function loadSnapshots(){
   const box=$('snapshots-content'); if(!box) return;
@@ -466,7 +486,7 @@ function loadSnapshots(){
     const entries=[];
     s.forEach(c=>entries.push({k:c.key,...c.val()}));
     entries.reverse();
-    if(!entries.length){box.innerHTML='<div style="color:var(--text-muted);font-size:12px">尚無版本快照<br><span style="font-size:11px">每次儲存時會自動建立</span></div>';return;}
+    if(!entries.length){box.innerHTML='<div style="color:var(--text-muted);font-size:12px">尚無版本快照<br><span style="font-size:11px">每次修改前會自動建立</span></div>';return;}
     const fmtTs=ts=>{const d=new Date(ts);return (d.getMonth()+1)+'/'+d.getDate()+' '+(d.getHours()+'').padStart(2,'0')+':'+(d.getMinutes()+'').padStart(2,'0');};
     box.innerHTML=entries.map((e,i)=>{
       const startT=e.createdAt||e.at; const endT=e.at;
@@ -474,7 +494,7 @@ function loadSnapshots(){
       return `<div style="display:flex;align-items:center;gap:8px;padding:9px 0;border-bottom:1px solid var(--border-light)">
         <div style="flex:1;min-width:0">
           <div style="font-size:12px"><span style="font-weight:700;color:var(--primary)">${esc(e.who||'?')}</span>・${esc(e.action||'')}</div>
-          <div style="font-size:11px;color:var(--text-muted);margin-top:1px">${timeStr}${i===0?' 〔最新〕':''}</div>
+          <div style="font-size:11px;color:var(--text-muted);margin-top:1px">${timeStr} 修改前${i===0?' 〔最新〕':''}</div>
         </div>
         <button class="btn sm ghost" style="flex-shrink:0;padding:4px 8px" onclick="downloadSnapshot('${e.k}')">${fi('download',11)}</button>
         <button class="btn sm ghost" style="flex-shrink:0" onclick="restoreAutoSnapshot('${e.k}')">${fi('rotate-ccw',11)} 還原</button>
@@ -503,7 +523,7 @@ function restoreAutoSnapshot(snapId){
     const fmtTs=ts=>{const d=new Date(ts);return (d.getMonth()+1)+'/'+d.getDate()+' '+(d.getHours()+'').padStart(2,'0')+':'+(d.getMinutes()+'').padStart(2,'0');};
     const timeStr=endT-startT>60000?fmtTs(startT)+' ~ '+fmtTs(endT):fmtTs(endT);
     appConfirm(`還原到「${esc(snap.who)}」${timeStr} 前的版本？\n目前資料將被覆蓋。`,()=>{
-      autoSnapshot('還原操作前的備份');
+      autoSnapshot('還原操作前的備份'); logChange('還原版本',(snap.who||'')+' '+timeStr);
       ['trips','days','items','places','memos','todos','polls','flights'].forEach(k=>{
         if(snap.data[k]){
           if(!DATA[k])DATA[k]={};
@@ -1322,6 +1342,8 @@ function dayDragEnd(){
     const d=DATA.days&&DATA.days[ACTIVE]&&DATA.days[ACTIVE][id];
     if(d&&/^第\d+天$/.test((d.label||'').trim())) upd[id+'/label']='第'+(i+1)+'天';
   });
+  const _beforeDays=sortedBy(DATA.days&&DATA.days[ACTIVE],'order').map(x=>x._id).join();
+  if(_beforeDays!==newIds.join()){ autoSnapshot('調整天數順序'); logChange('調整天數順序',''); }
   if(Object.keys(upd).length) fbUpdate('days/'+ACTIVE,upd);
   _ddrag=null;
   renderItin(); // 重新渲染以更新單/雙日的顏色交錯與天數字眼
@@ -1330,16 +1352,17 @@ function dayDragEnd(){
 function addDay(){
   const days=DATA.days&&DATA.days[ACTIVE]?DATA.days[ACTIVE]:{}; const n=Object.keys(days).length; const k=uid();
   fbSet('days/'+ACTIVE+'/'+k,{label:'第'+(n+1)+'天',date:'',order:n});
+  logChange('新增天數','第'+(n+1)+'天');
 }
 function dayMenu(id){
   const d=DATA.days[ACTIVE][id];
   modal(`<div class="modal-title">${esc(d.label||'這天')}</div>
     <label class="fld">名稱</label><input class="tag-input" id="d-label" value="${esc(d.label||'')}">
     <label class="fld">日期</label><input type="date" class="tag-input" id="d-date" value="${esc(d.date||'')}">
-    <div class="modal-acts"><button class="btn danger" onclick="confirmDel('刪除這天及其行程？',()=>{fbRemove('days/${ACTIVE}/${id}');fbRemove('items/${ACTIVE}/${id}');closeModal()})">刪除</button>
+    <div class="modal-acts"><button class="btn danger" onclick="confirmDel('刪除這天及其行程？',()=>{fbRemove('days/${ACTIVE}/${id}');fbRemove('items/${ACTIVE}/${id}',{silent:true});closeModal()})">刪除</button>
     <button class="btn" style="flex:1" onclick="saveDayMeta('${id}')">儲存</button></div>`);
 }
-function saveDayMeta(id){ fbUpdate('days/'+ACTIVE+'/'+id,{label:$('d-label').value.trim(),date:$('d-date').value}); closeModal(); toast('已更新'); }
+function saveDayMeta(id){ autoSnapshot('編輯天數'); logChange('編輯天數',$('d-label').value.trim()); fbUpdate('days/'+ACTIVE+'/'+id,{label:$('d-label').value.trim(),date:$('d-date').value}); closeModal(); toast('已更新'); }
 
 /* 班機 */
 let _flightMembers=[];
@@ -1390,6 +1413,7 @@ function saveFlight(id){
   const flightNo=$('fl-no').value.trim();
   if(!flightNo){toast('請輸入航班號碼');return;}
   const direction=_seg['fl-dir']||(document.querySelector('#fl-dir button.on')?.dataset.v||'out');
+  autoSnapshot(id?'編輯班機':'新增班機'); logChange(id?'編輯班機':'新增班機',flightNo);
   const obj={flightNo,direction,depDate:$('fl-dd').value,arrDate:$('fl-ad').value,depTime:$('fl-dt').value,arrTime:$('fl-at').value,members:_flightMembers.join(', '),note:$('fl-note').value.trim(),updatedBy:ME,updatedAt:Date.now()};
   if(!id){ id=uid(); obj.createdAt=Date.now(); fbSet('flights/'+ACTIVE+'/'+id,obj); }
   else fbUpdate('flights/'+ACTIVE+'/'+id,obj);
@@ -1498,7 +1522,7 @@ function saveItem(dayId,itId){
   } else {
     if(targetDay!==dayId){
       const old=(DATA.items[ACTIVE][dayId]&&DATA.items[ACTIVE][dayId][itId])||{}; obj.order=old.order||0;
-      fbRemove('items/'+ACTIVE+'/'+dayId+'/'+itId); fbSet('items/'+ACTIVE+'/'+targetDay+'/'+itId,obj);
+      fbRemove('items/'+ACTIVE+'/'+dayId+'/'+itId,{silent:true}); fbSet('items/'+ACTIVE+'/'+targetDay+'/'+itId,obj);
     } else { obj.order=(DATA.items[ACTIVE][dayId]&&DATA.items[ACTIVE][dayId][itId]?.order)||0; fbUpdate('items/'+ACTIVE+'/'+dayId+'/'+itId,obj); }
   }
   logChange(itId?'編輯行程項目':'新增行程項目',name);
@@ -1567,13 +1591,16 @@ function dragEnd(){
     // 跨天移動：從原天刪除，加到新天
     const oldItem=Object.assign({},(DATA.items&&DATA.items[ACTIVE]&&DATA.items[ACTIVE][origDayId]&&DATA.items[ACTIVE][origDayId][itId])||{});
     delete oldItem._id; oldItem.updatedBy=ME; oldItem.updatedAt=Date.now(); oldItem.order=newIds.indexOf(itId);
-    fbRemove('items/'+ACTIVE+'/'+origDayId+'/'+itId);
+    autoSnapshot('移動行程項目'); logChange('移動行程項目',oldItem.name||'');
+    fbRemove('items/'+ACTIVE+'/'+origDayId+'/'+itId,{silent:true});
     fbSet('items/'+ACTIVE+'/'+newDayId+'/'+itId,oldItem);
     const newUpd={}; newIds.forEach((id,i)=>{newUpd[id+'/order']=i;}); fbUpdate('items/'+ACTIVE+'/'+newDayId,newUpd);
     // 更新原天剩餘順序
     const oldDayData=DATA.items&&DATA.items[ACTIVE]&&DATA.items[ACTIVE][origDayId];
     if(oldDayData){ const rem=Object.keys(oldDayData).filter(k=>k!==itId).map(k=>Object.assign({_id:k},oldDayData[k])).sort((a,b)=>(a.order||0)-(b.order||0)); const oldUpd={}; rem.forEach((it,i)=>{oldUpd[it._id+'/order']=i;}); if(Object.keys(oldUpd).length) fbUpdate('items/'+ACTIVE+'/'+origDayId,oldUpd); }
   } else {
+    const before=sortedBy(DATA.items&&DATA.items[ACTIVE]&&DATA.items[ACTIVE][origDayId],'order').map(x=>x._id).join();
+    if(before!==newIds.join()){ autoSnapshot('調整行程順序'); logChange('調整行程順序',(DATA.items[ACTIVE][origDayId][itId]||{}).name||''); }
     const upd={}; newIds.forEach((id,i)=>{upd[id+'/order']=i;}); fbUpdate('items/'+ACTIVE+'/'+origDayId,upd);
   }
   _drag=null;
@@ -1721,6 +1748,7 @@ function addPlaceToItin(id){
 function doAddPlace(pid,dayId){
   const p=DATA.places[ACTIVE][pid];
   const cur=DATA.items&&DATA.items[ACTIVE]&&DATA.items[ACTIVE][dayId]?Object.keys(DATA.items[ACTIVE][dayId]).length:0;
+  logChange('收藏加入行程',p.name||'');
   fbSet('items/'+ACTIVE+'/'+dayId+'/'+uid(),{type:p.cat||'spot',name:p.name,mapUrl:p.mapUrl||'',note:p.note||'',time:'',transitMode:'transit',transitMin:'',order:cur,placeId:pid,updatedBy:ME,updatedAt:Date.now()});
   toast('已加入行程');
   // 從行程頁的「從收藏加入」挑選視窗加入時，加完繼續留在挑選視窗，方便一次連續加好幾個
@@ -2000,6 +2028,7 @@ function toggleTodoMore(){
 }
 function saveTodo(id){
   const title=$('td-title').value.trim(); if(!title){toast('請輸入標題');return;}
+  autoSnapshot(id?'編輯待辦':'新增待辦'); logChange(id?'編輯待辦':'新增待辦',title);
   const obj={title,dueDate:$('td-due').value,note:$('td-note').value.trim(),url:$('td-url').value.trim(),done:false,by:ME,updatedBy:ME,updatedAt:Date.now()};
   if(!id){ obj.createdAt=Date.now(); fbSet('todos/'+ACTIVE+'/'+uid(),obj); }
   else { const old=DATA.todos[ACTIVE][id]; fbUpdate('todos/'+ACTIVE+'/'+id,{...obj,done:old.done,createdAt:old.createdAt}); }
@@ -2132,101 +2161,336 @@ function _memoLinesToDom(lines,ed){
 }
 function getMemoEditorLines(){
   const ed=$('m-editor'); if(!ed) return [];
-  return Array.from(ed.querySelectorAll('.me-line')).map(d=>{
-    const type=d.dataset.type||'text';
-    const text=(d.innerText||'').replace(/\n/g,'').trim();
-    return {type,text,done:d.dataset.done==='1'};
+  _meNormalize(true);
+  const lines=Array.from(ed.querySelectorAll('.me-line')).map(d=>{
+    const type=ME_TYPES.includes(d.dataset.type)?d.dataset.type:'text';
+    const text=_meText(d).trim();
+    return {type,text,done:type==='check'&&d.dataset.done==='1'};
   });
+  // 去掉頭尾多餘的空白行
+  while(lines.length&&!lines[0].text) lines.shift();
+  while(lines.length&&!lines[lines.length-1].text) lines.pop();
+  return lines;
 }
+
+/* ═══ 備忘錄編輯器（Word 式）═══
+   - 每一行是 <div class="me-line" data-type="text|bullet|numbered|check">
+   - 中文輸入法組字中（有底線選字時）按 Enter 只會確認選字，不會換行
+   - 貼上內容一律轉成純文字並保留換行，自動辨識 •、-、1.、☐ 等開頭
+   - 清單中按 Enter 延續同格式；空的項目按 Enter（或行首按退格）結束清單 */
+const ME_TYPES=['text','bullet','numbered','check'];
+const ME_MARK='⁣';
+let _meComposing=false,_meCompEndAt=0,_meSkipEnterUntil=0,_meLastRange=null;
+function _meEd(){ return $('m-editor'); }
+function _meLineOf(n){
+  const ed=_meEd(); if(!ed||!n) return null;
+  if(n===ed) return null;
+  while(n&&n.parentNode!==ed) n=n.parentNode;
+  return (n&&n.nodeType===1&&n.classList.contains('me-line'))?n:null;
+}
+function _meLineAt(container,offset,isEnd){
+  const ed=_meEd();
+  if(container===ed){
+    const kids=ed.children; if(!kids.length) return null;
+    const i=isEnd?Math.max(0,offset-1):Math.min(offset,kids.length-1);
+    return kids[i]||kids[kids.length-1];
+  }
+  return _meLineOf(container);
+}
+function _meText(line){ return (line.textContent||'').replace(/[\r\n​﻿]/g,'').split(ME_MARK).join(''); }
+function _meSetLineText(line,t){ line.textContent=t||''; if(!line.textContent) line.innerHTML='<br>'; }
+function _meSetType(line,type,done){
+  line.dataset.type=type;
+  if(type==='check'){ if(done!==undefined) line.dataset.done=done?'1':''; }
+  else line.dataset.done='';
+  line.className='me-line'+(type==='check'&&line.dataset.done==='1'?' done':'');
+}
+function _meMakeLine(type,text,done){
+  const d=document.createElement('div'); d.className='me-line';
+  _meSetType(d,ME_TYPES.includes(type)?type:'text',!!done);
+  _meSetLineText(d,text);
+  return d;
+}
+function _meCaretOffset(line,container,offset){
+  if(container===line||line.contains(container)){
+    const r=document.createRange(); r.selectNodeContents(line);
+    try{ r.setEnd(container,offset); }catch(e){ return _meText(line).length; }
+    return r.toString().replace(/[\r\n]/g,'').split(ME_MARK).join('').length;
+  }
+  return _meText(line).length;
+}
+function _meSetCaret(line,off){
+  const s=window.getSelection(), r=document.createRange();
+  const w=document.createTreeWalker(line,NodeFilter.SHOW_TEXT); let t,last=null,rem=off;
+  while((t=w.nextNode())){ last=t; if(rem<=t.nodeValue.length){ r.setStart(t,rem); r.collapse(true); s.removeAllRanges(); s.addRange(r); return; } rem-=t.nodeValue.length; }
+  if(last) r.setStart(last,last.nodeValue.length); else r.setStart(line,0);
+  r.collapse(true); s.removeAllRanges(); s.addRange(r);
+}
+function _meScrollTo(line){ try{ line.scrollIntoView({block:'nearest'}); }catch(e){} }
+
+/* 把任意 DOM 內容轉成文字（<br>、區塊元素都視為換行） */
+function _meBlockText(el){
+  let out='';
+  const BLOCK=/^(DIV|P|LI|H[1-6]|UL|OL|BLOCKQUOTE|PRE|TR|SECTION|ARTICLE|HEADER|FOOTER|TABLE|DT|DD)$/;
+  const walk=n=>{ n.childNodes.forEach(k=>{
+    if(k.nodeType===3) out+=k.nodeValue;
+    else if(k.nodeType===1){
+      if(k.tagName==='BR') out+='\n';
+      else if(/^(SCRIPT|STYLE|META|TITLE)$/.test(k.tagName)) return;
+      else if(BLOCK.test(k.tagName)){ if(out&&!out.endsWith('\n')) out+='\n'; walk(k); if(!out.endsWith('\n')) out+='\n'; }
+      else walk(k);
+    }
+  }); };
+  walk(el);
+  return out.replace(/\n$/,'');
+}
+/* 結構是否乾淨：每個子節點都是 .me-line，行內只有文字（最後可有一個 <br>） */
+function _meIsClean(ed){
+  if(!ed.firstChild) return false;
+  for(const c of ed.childNodes){
+    if(c.nodeType!==1||c.tagName!=='DIV'||!c.classList.contains('me-line')) return false;
+    const kids=c.childNodes;
+    for(let i=0;i<kids.length;i++){
+      const k=kids[i];
+      if(k.nodeType===3) continue;
+      if(k.nodeType===1&&k.tagName==='BR'&&i===kids.length-1) continue;
+      return false;
+    }
+  }
+  return true;
+}
+/* 瀏覽器有時會插入 <span>、<br>、裸文字（全選刪除、復原、拖曳等），這裡重新整理成一行一個 div，並保留游標位置 */
+function _meNormalize(force){
+  const ed=_meEd(); if(!ed) return;
+  if(_meComposing&&!force) return;
+  if(_meIsClean(ed)) return;
+  const sel=window.getSelection(); let marked=false;
+  if(sel.rangeCount&&ed.contains(sel.anchorNode)){
+    try{ const r=sel.getRangeAt(0).cloneRange(); r.collapse(true); r.insertNode(document.createTextNode(ME_MARK)); marked=true; }catch(e){}
+  }
+  const lines=[]; let pend=null;
+  const flush=()=>{ if(pend){ lines.push(pend); pend=null; } };
+  Array.from(ed.childNodes).forEach(c=>{
+    if(c.nodeType===3){ if(!pend) pend={type:'text',text:'',done:false}; pend.text+=c.nodeValue; }
+    else if(c.nodeType===1){
+      if(c.tagName==='BR'){ if(!pend) pend={type:'text',text:'',done:false}; flush(); }
+      else if(/^(DIV|P|LI|H[1-6]|UL|OL|BLOCKQUOTE|PRE|SECTION|ARTICLE|TABLE)$/.test(c.tagName)){
+        flush();
+        const isLine=c.classList&&c.classList.contains('me-line');
+        const type=isLine&&ME_TYPES.includes(c.dataset.type)?c.dataset.type:'text';
+        const done=isLine&&c.dataset.done==='1';
+        _meBlockText(c).split('\n').forEach((t,i)=>lines.push({type,text:t,done:i===0?done:false}));
+      } else { if(!pend) pend={type:'text',text:'',done:false}; pend.text+=c.textContent; }
+    }
+  });
+  flush();
+  ed.innerHTML='';
+  (lines.length?lines:[{type:'text',text:''}]).forEach(l=>ed.appendChild(_meMakeLine(l.type,l.text.replace(/[\r\n]/g,''),l.done)));
+  if(marked){
+    for(const ln of ed.children){
+      const i=ln.textContent.indexOf(ME_MARK);
+      if(i>=0){ _meSetLineText(ln,ln.textContent.split(ME_MARK).join('')); _meSetCaret(ln,i); break; }
+    }
+  }
+}
+/* 刪除目前反白的內容（可跨行），刪完游標停在刪除處 */
+function _meDeleteSelection(){
+  const sel=window.getSelection(); if(!sel.rangeCount) return;
+  const r=sel.getRangeAt(0); if(r.collapsed) return;
+  const a=_meLineAt(r.startContainer,r.startOffset,false), b=_meLineAt(r.endContainer,r.endOffset,true);
+  if(!a||!b){ r.deleteContents(); _meNormalize(true); return; }
+  const aOff=_meCaretOffset(a,r.startContainer,r.startOffset), bOff=_meCaretOffset(b,r.endContainer,r.endOffset);
+  const head=_meText(a).slice(0,aOff), tail=_meText(b).slice(bOff);
+  if(a!==b){ let n=a.nextElementSibling; while(n&&n!==b){ const nx=n.nextElementSibling; n.remove(); n=nx; } b.remove(); }
+  _meSetLineText(a,head+tail); _meSetCaret(a,head.length);
+}
+function _meEnter(){
+  const ed=_meEd(); if(!ed) return;
+  _meNormalize(true); _meDeleteSelection();
+  const sel=window.getSelection(); if(!sel.rangeCount) return;
+  const r=sel.getRangeAt(0);
+  const line=_meLineAt(r.startContainer,r.startOffset,false); if(!line) return;
+  const type=line.dataset.type||'text', txt=_meText(line);
+  // 空的條列/編號/清單項目按 Enter → 結束清單（回到純文字）
+  if(type!=='text'&&!txt.trim()){ _meSetType(line,'text'); _meSetLineText(line,''); _meSetCaret(line,0); _updateMFB('text'); return; }
+  const off=_meCaretOffset(line,r.startContainer,r.startOffset);
+  _meSetLineText(line,txt.slice(0,off));
+  const nl=_meMakeLine(type,txt.slice(off),false); // 新的清單項目預設未勾選
+  line.after(nl); _meSetCaret(nl,0); _meScrollTo(nl); _updateMFB(type);
+}
+/* 行首按退格：清單項目 → 先變回純文字；純文字 → 併入上一行（同 Word） */
+function _meBackspace(e){
+  const sel=window.getSelection(); if(!sel.rangeCount) return false;
+  const r=sel.getRangeAt(0); if(!r.collapsed) return false;
+  const line=_meLineAt(r.startContainer,r.startOffset,false); if(!line) return false;
+  if(_meCaretOffset(line,r.startContainer,r.startOffset)>0) return false;
+  const type=line.dataset.type||'text';
+  if(type!=='text'){ e.preventDefault(); _meSetType(line,'text'); _meSetCaret(line,0); _updateMFB('text'); return true; }
+  const prev=line.previousElementSibling; if(!prev){ e.preventDefault(); return true; }
+  e.preventDefault();
+  const pt=_meText(prev); _meSetLineText(prev,pt+_meText(line)); line.remove();
+  _meSetCaret(prev,pt.length); _updateMFB(prev.dataset.type||'text'); return true;
+}
+/* 打字自動辨識：行首輸入「- 」「1. 」「[ ] 」等 */
+function _meDetectPrefix(t){
+  let x;
+  if((x=t.match(/^[-*•·‧・－＊]\s/))) return {type:'bullet',len:x[0].length};
+  if((x=t.match(/^[0-9０-９]{1,3}[.．)）]\s/))) return {type:'numbered',len:x[0].length};
+  if((x=t.match(/^\[\s?\]\s/))) return {type:'check',len:x[0].length,done:false};
+  if((x=t.match(/^\[[xX]\]\s/))) return {type:'check',len:x[0].length,done:true};
+  return null;
+}
+function _meAfterInput(){
+  const ed=_meEd(); if(!ed||_meComposing) return;
+  _meNormalize();
+  const sel=window.getSelection(); if(!sel.rangeCount||!ed.contains(sel.anchorNode)) return;
+  const line=_meLineAt(sel.anchorNode,sel.anchorOffset,false); if(!line) return;
+  const txt=_meText(line), m=_meDetectPrefix(txt);
+  if(m&&_meCaretOffset(line,sel.anchorNode,sel.anchorOffset)===m.len){
+    _meSetType(line,m.type,m.done); _meSetLineText(line,txt.slice(m.len)); _meSetCaret(line,0);
+  }
+  _updateMFB(line.dataset.type||'text');
+}
+/* 貼上的每一行：辨識常見的條列 / 編號 / 勾選符號 */
+function _mePasteLine(s){
+  s=s.replace(/\t/g,' ').replace(/[​﻿⁣]/g,'').replace(/\s+$/,'');
+  let x;
+  if((x=s.match(/^\s*(?:[☐□◻❏○]\s*|\[\s?\]\s*|-\s\[\s\]\s*)/))) return {type:'check',text:s.slice(x[0].length),done:false};
+  if((x=s.match(/^\s*(?:[☑✅✔☒]\s*|\[[xX]\]\s*|-\s\[[xX]\]\s*)/))) return {type:'check',text:s.slice(x[0].length),done:true};
+  if((x=s.match(/^\s*(?:[•·‧・●◦▪▫‣⁃]\s*|[-*－＊]\s+)/))) return {type:'bullet',text:s.slice(x[0].length)};
+  if((x=s.match(/^\s*(?:[0-9０-９]{1,3}(?:[.．)）](?=\s)|、)|[(（][0-9０-９]{1,3}[)）])\s*/))) return {type:'numbered',text:s.slice(x[0].length)};
+  return {type:null,text:s.replace(/^\s+/,'')};
+}
+function _meInsertText(t){
+  const ed=_meEd(); if(!ed||t==null) return;
+  t=String(t).replace(/\r\n?/g,'\n').replace(/[​﻿⁣]/g,'').replace(/ /g,' ');
+  let segs=t.split('\n');
+  while(segs.length>1&&!segs[0].trim()) segs.shift();
+  while(segs.length>1&&!segs[segs.length-1].trim()) segs.pop();
+  segs=segs.filter((v,i)=>!(i>0&&!v.trim()&&!segs[i-1].trim())); // 連續空行只留一行
+  _meNormalize(true);
+  const sel=window.getSelection();
+  if(!sel.rangeCount||!ed.contains(sel.anchorNode)){ const last=ed.lastElementChild; if(last) _meSetCaret(last,_meText(last).length); }
+  _meDeleteSelection();
+  const r=sel.getRangeAt(0);
+  const line=_meLineAt(r.startContainer,r.startOffset,false)||ed.lastElementChild; if(!line) return;
+  const curType=line.dataset.type||'text', txt=_meText(line), off=_meCaretOffset(line,r.startContainer,r.startOffset);
+  const before=txt.slice(0,off), after=txt.slice(off);
+  if(segs.length===1){
+    const one=segs[0].replace(/\t/g,' ');
+    _meSetLineText(line,before+one+after); _meSetCaret(line,(before+one).length); _updateMFB(curType); return;
+  }
+  const parsed=segs.map(_mePasteLine);
+  const first=parsed[0];
+  if(!before.trim()&&first.type) _meSetType(line,first.type,first.done);
+  _meSetLineText(line,before+first.text);
+  const inherit=(line.dataset.type||'text');
+  let prev=line;
+  for(let i=1;i<parsed.length;i++){
+    const p=parsed[i], blank=!p.text.trim()&&!p.type;
+    const type=p.type||(blank?'text':inherit);
+    const isLast=i===parsed.length-1;
+    const nl=_meMakeLine(type,p.text+(isLast?after:''),p.done);
+    prev.after(nl); prev=nl;
+  }
+  _meSetCaret(prev,_meText(prev).length-after.length); _meScrollTo(prev); _updateMFB(prev.dataset.type||'text');
+}
+/* 工具列：游標所在行（或反白的多行）切換格式；再按一次同一個按鈕 → 回到純文字 */
 function memoFmt(type){
-  const ed=$('m-editor'); if(!ed) return;
-  const sel=window.getSelection(); let node=sel&&sel.anchorNode;
-  while(node&&node.parentElement!==ed) node=node.parentElement;
-  if(!node||!node.classList?.contains('me-line')) node=ed.lastElementChild;
-  if(!node) return;
-  node.dataset.type=type;
-  node.className='me-line'+(type==='check'&&node.dataset.done==='1'?' done':'');
-  _updateMFB(type); ed.focus();
+  const ed=_meEd(); if(!ed) return;
+  _meNormalize(true);
+  const sel=window.getSelection();
+  let r=(sel.rangeCount&&ed.contains(sel.anchorNode))?sel.getRangeAt(0):(_meLastRange&&ed.contains(_meLastRange.startContainer)?_meLastRange:null);
+  let a=null,b=null;
+  if(r){ a=_meLineAt(r.startContainer,r.startOffset,false); b=r.collapsed?a:_meLineAt(r.endContainer,r.endOffset,true); }
+  if(!a){ a=b=ed.lastElementChild; r=null; }
+  if(!a) return;
+  if(!b) b=a;
+  const lines=[]; let n=a; while(n){ lines.push(n); if(n===b) break; n=n.nextElementSibling; }
+  const allSame=lines.every(l=>(l.dataset.type||'text')===type);
+  const target=(allSame&&type!=='text')?'text':type;
+  lines.forEach(l=>_meSetType(l,target,target==='check'?l.dataset.done==='1':undefined));
+  ed.focus();
+  if(r){ try{ sel.removeAllRanges(); sel.addRange(r); }catch(e){ _meSetCaret(a,_meText(a).length); } }
+  else _meSetCaret(a,_meText(a).length);
+  _updateMFB(target);
+}
+function _meRenumber(){
+  const ed=_meEd(); if(!ed) return; let n=0;
+  for(const l of ed.children){ if(l.dataset&&l.dataset.type==='numbered'){ n++; if(l.dataset.n!==String(n)) l.dataset.n=n; } }
 }
 function _updateMFB(type){
+  _meRenumber();
   ['text','bullet','numbered','check'].forEach(t=>{ const b=$('mfb-'+t); if(b) b.classList.toggle('active',t===type); });
 }
 function _moveCursorEnd(el){
   const r=document.createRange(),s=window.getSelection();
   r.selectNodeContents(el); r.collapse(false); s.removeAllRanges(); s.addRange(r);
 }
+document.addEventListener('selectionchange',()=>{
+  const ed=_meEd(); if(!ed) return;
+  const s=window.getSelection(); if(!s.rangeCount||!ed.contains(s.anchorNode)) return;
+  _meLastRange=s.getRangeAt(0).cloneRange();
+  const ln=_meLineAt(s.anchorNode,s.anchorOffset,false); if(ln) _updateMFB(ln.dataset.type||'text');
+});
 function _initMemoEditor(lines){
   const ed=$('m-editor'); if(!ed) return;
+  _meComposing=false; _meLastRange=null;
   _memoLinesToDom(lines,ed);
-  _updateMFB((lines&&lines[0]&&lines[0].type)||'text');
+  _updateMFB((lines&&lines[0]&&lines[0].type==='gap'?'text':(lines&&lines[0]&&lines[0].type))||'text');
+
+  // 中文/日文輸入法組字狀態
+  ed.addEventListener('compositionstart',()=>{ _meComposing=true; });
+  ed.addEventListener('compositionend',()=>{ _meComposing=false; _meCompEndAt=Date.now(); setTimeout(_meAfterInput,0); });
 
   ed.addEventListener('keydown',function(e){
-    if(e.key==='Enter'){
+    if(e.key==='Enter'||e.keyCode===13){
+      // 選字中的 Enter 是「確認選字」，交給輸入法處理（Safari 會先觸發 compositionend 再送出 keyCode 229）
+      const justComposed=Date.now()-_meCompEndAt<60;
+      if(e.isComposing||_meComposing||(e.keyCode===229&&justComposed)||(justComposed&&/Safari/.test(navigator.userAgent)&&!/Chrome/.test(navigator.userAgent))){ _meSkipEnterUntil=Date.now()+120; return; }
+      if(e.keyCode===229) return; // Android 鍵盤：改由 beforeinput 處理
+      e.preventDefault(); _meEnter(); return;
+    }
+    if(e.key==='Backspace'&&!e.isComposing&&!_meComposing&&e.keyCode!==229){ _meBackspace(e); }
+  });
+  // 部分手機鍵盤（Android）不送正常 keydown，改由 beforeinput 處理
+  ed.addEventListener('beforeinput',function(e){
+    if(e.isComposing||_meComposing) return;
+    const t=e.inputType;
+    if(t==='insertParagraph'||t==='insertLineBreak'){
       e.preventDefault();
-      const sel=window.getSelection(); if(!sel.rangeCount) return;
-      const curRange=sel.getRangeAt(0);
-      // Find .me-line ancestor
-      let node=curRange.startContainer;
-      while(node&&(!node.classList||!node.classList.contains('me-line'))) node=node.parentElement;
-      if(!node||node.parentElement!==ed) return;
-      const curType=node.dataset.type||'text';
-      // Empty bullet/check/numbered → convert to text (like iPhone Notes)
-      if(!(node.innerText||'').replace(/\n/g,'').trim()&&curType!=='text'){
-        node.dataset.type='text'; node.className='me-line'; _updateMFB('text'); return;
-      }
-      // Split at cursor: extract text after cursor into new div
-      const afterRange=document.createRange();
-      afterRange.selectNodeContents(node);
-      afterRange.setStart(curRange.startContainer,curRange.startOffset);
-      const afterFrag=afterRange.extractContents();
-      const afterText=(afterFrag.textContent||'');
-      // Ensure current line is not visually empty
-      if(!(node.textContent||'').trim()) node.innerHTML='<br>';
-      const newDiv=document.createElement('div'); newDiv.className='me-line';
-      newDiv.dataset.type=curType;
-      if(curType==='check'&&node.dataset.done==='1'){newDiv.classList.add('done');newDiv.dataset.done='1';}
-      newDiv.textContent=afterText;
-      if(!afterText) newDiv.innerHTML='<br>';
-      if(node.nextSibling) ed.insertBefore(newDiv,node.nextSibling); else ed.appendChild(newDiv);
-      const r=document.createRange(),s=window.getSelection(); r.setStart(newDiv,0); r.collapse(true); s.removeAllRanges(); s.addRange(r);
-    } else if(e.key==='Backspace'){
-      const sel=window.getSelection(); let node=sel&&sel.anchorNode;
-      while(node&&node.parentElement!==ed) node=node.parentElement;
-      if(node&&node.classList?.contains('me-line')){
-        const txt=(node.innerText||'').replace(/\n/g,'').trim();
-        if(!txt&&ed.querySelectorAll('.me-line').length>1){
-          e.preventDefault();
-          const prev=node.previousSibling||node.nextSibling; node.remove();
-          if(prev){const r=document.createRange(),s=window.getSelection();r.selectNodeContents(prev);r.collapse(false);s.removeAllRanges();s.addRange(r);}
-        }
-      }
+      if(Date.now()<_meSkipEnterUntil) return;
+      _meEnter();
+    } else if(t==='deleteContentBackward'){
+      _meBackspace(e);
+    } else if(t==='insertFromPaste'||t==='insertFromDrop'||t==='insertReplacementText'){
+      // 交給 paste / drop 處理或瀏覽器處理後再整理
     }
   });
-
-  ed.addEventListener('input',function(){
-    const sel=window.getSelection(); let node=sel&&sel.anchorNode;
-    while(node&&node.parentElement!==ed) node=node.parentElement;
-    if(!node||!node.classList?.contains('me-line')) return;
-    const txt=node.innerText||'';
-    if(txt.startsWith('- ')||txt.startsWith('• ')){
-      node.dataset.type='bullet'; node.textContent=txt.slice(txt.startsWith('• ')?2:2); _moveCursorEnd(node);
-    } else if(/^\d+\.\s/.test(txt)){
-      node.dataset.type='numbered'; node.textContent=txt.replace(/^\d+\.\s/,''); _moveCursorEnd(node);
-    } else if(txt.startsWith('[ ] ')||txt.startsWith('[] ')){
-      node.dataset.type='check'; node.dataset.done=''; node.className='me-line';
-      node.textContent=txt.replace(/^\[[ ]?\] ?/,''); _moveCursorEnd(node);
-    } else if(txt.startsWith('[x] ')){
-      node.dataset.type='check'; node.dataset.done='1'; node.className='me-line done';
-      node.textContent=txt.replace(/^\[x\] /,''); _moveCursorEnd(node);
-    }
-    _updateMFB(node.dataset.type||'text');
+  ed.addEventListener('input',function(e){
+    if(e.isComposing||_meComposing) return;
+    _meAfterInput();
   });
-
-  ['keyup','click','touchend'].forEach(ev=>ed.addEventListener(ev,function(){
-    const sel=window.getSelection(); let node=sel&&sel.anchorNode;
-    while(node&&node.parentElement!==ed) node=node.parentElement;
-    if(node&&node.classList?.contains('me-line')) _updateMFB(node.dataset.type||'text');
-  }));
+  // 貼上：一律轉成純文字並保留換行
+  ed.addEventListener('paste',function(e){
+    const cd=e.clipboardData||window.clipboardData; if(!cd) return;
+    e.preventDefault();
+    let t=cd.getData('text/plain')||'';
+    if(!t){ const h=cd.getData('text/html'); if(h){ const tmp=document.createElement('div'); tmp.innerHTML=h.replace(/<(script|style)[\s\S]*?<\/\1>/gi,''); t=_meBlockText(tmp); } }
+    _meInsertText(t);
+  });
+  ed.addEventListener('dragstart',e=>e.preventDefault());
+  ed.addEventListener('drop',function(e){
+    const t=e.dataTransfer&&e.dataTransfer.getData('text/plain'); e.preventDefault(); if(!t) return;
+    const pos=document.caretRangeFromPoint?document.caretRangeFromPoint(e.clientX,e.clientY):null;
+    if(pos){ const s=window.getSelection(); s.removeAllRanges(); s.addRange(pos); }
+    _meInsertText(t);
+  });
+  // 點清單前面的方框 → 勾選 / 取消
+  ed.addEventListener('click',function(e){
+    const ln=_meLineOf(e.target); if(!ln||ln.dataset.type!=='check') return;
+    if(e.clientX-ln.getBoundingClientRect().left<=18){ _meSetType(ln,'check',ln.dataset.done!=='1'); }
+  });
 }
 
 /* ── memo display helpers ── */
@@ -2278,13 +2542,13 @@ function editMemo(id,sec){
     <div class="seg" id="m-sec">${Object.keys(SECT).map(k=>`<button data-v="${k}" class="${sec===k?'on':''}" onclick="segPick('m-sec','${k}')">${fi(SECT[k][1],12)} ${getSectLabel(k)}</button>`).join('')}</div>
     <label class="fld">內容</label>
     <div class="memo-fmt-bar">
-      <button class="mfb" id="mfb-text" onclick="memoFmt('text')">${fi('align-left',12)} 文字</button>
-      <button class="mfb" id="mfb-bullet" onclick="memoFmt('bullet')">${fi('list',12)} 條列</button>
-      <button class="mfb" id="mfb-numbered" onclick="memoFmt('numbered')">${fi('list-numbers',12)} 編號</button>
-      <button class="mfb" id="mfb-check" onclick="memoFmt('check')">${fi('checkbox',12)} 清單</button>
+      <button type="button" class="mfb" id="mfb-text" onmousedown="event.preventDefault()" onclick="memoFmt('text')">${fi('align-left',12)} 文字</button>
+      <button type="button" class="mfb" id="mfb-bullet" onmousedown="event.preventDefault()" onclick="memoFmt('bullet')">${fi('list',12)} 條列</button>
+      <button type="button" class="mfb" id="mfb-numbered" onmousedown="event.preventDefault()" onclick="memoFmt('numbered')">${fi('list-numbers',12)} 編號</button>
+      <button type="button" class="mfb" id="mfb-check" onmousedown="event.preventDefault()" onclick="memoFmt('check')">${fi('checkbox',12)} 清單</button>
     </div>
     <div class="memo-editor" id="m-editor" contenteditable="true" spellcheck="false"></div>
-    <p style="font-size:11px;color:var(--text-muted);margin:4px 2px 8px;line-height:1.5">游標在哪行 → 點上方按鈕切換格式；或直接打 <code>- </code> / <code>1. </code> / <code>[ ] </code> 自動辨識</p>
+    <p style="font-size:11px;color:var(--text-muted);margin:4px 2px 8px;line-height:1.5">游標在哪行（或反白多行）→ 點上方按鈕切換格式，再點一次回到文字；Enter 換行會延續格式，空白項目再按 Enter 結束清單</p>
     <label class="fld">連結（選填，可新增多個）</label>
     <div id="m-links-list">${renderMemoLinkRows(m)}</div>
     <button onclick="addMemoLinkRow()" class="btn ghost" style="width:100%;margin-top:4px;font-size:12px;padding:7px 12px">${fi('plus',12)} 新增連結</button>
@@ -2332,7 +2596,7 @@ function renderTools(){
   h+=`<div style="font-weight:900;font-size:13px;color:var(--text-secondary);margin:18px 4px 6px">${fi('file-text',13)} 匯出 / 離線</div>
     <div class="card" style="padding:12px">
     <button class="btn full ghost" onclick="exportPDF()">${fi('printer',14)} 匯出 / 列印行程（存成 PDF）</button>
-    <p style="font-size:11px;color:var(--text-muted);margin:8px 2px 0;line-height:1.6">列印視窗選「另存為 PDF」即可下載完整行程。</p></div>`;
+    <p style="font-size:11px;color:var(--text-muted);margin:8px 2px 0;line-height:1.6">會以「行程頁」的樣子輸出（全部天數展開），在列印視窗選「另存為 PDF」即可。</p></div>`;
   const _tripRoles=tripRoles(ACTIVE);
   const _roleArr=Object.keys(_tripRoles).map(k=>({k,..._tripRoles[k]}));
   h+=`<div style="font-weight:900;font-size:13px;color:var(--text-secondary);margin:18px 4px 6px">${fi('users',13)} 旅程成員</div>
@@ -2356,7 +2620,7 @@ function renderTools(){
     </div>`;
   h+=`<div style="font-weight:900;font-size:13px;color:var(--text-secondary);margin:18px 4px 6px">${fi('rotate-ccw',13)} 版本紀錄（最近 5 份）</div>
     <div class="card" style="padding:12px">
-      <p style="font-size:11px;color:var(--text-muted);margin:0 0 8px;line-height:1.6">每次儲存時自動建立快照，可隨時還原到任意版本。</p>
+      <p style="font-size:11px;color:var(--text-muted);margin:0 0 8px;line-height:1.6">每次新增、修改、刪除前自動備份（同一人 30 分鐘內合併為一份），按「還原」可回到那次修改前的狀態。</p>
       <div id="snapshots-content"><div style="color:var(--text-muted);font-size:12px">載入中…</div></div>
     </div>`;
   h+=`<div style="font-weight:900;font-size:13px;color:var(--text-secondary);margin:18px 4px 6px">${fi('clock',13)} 修改紀錄（最近 30 筆）</div>
@@ -2514,6 +2778,7 @@ function showPollVoters(pollId,optId){
 function addPollOpt(pollId){
   const t=prompt('新增選項'); if(!t||!t.trim())return;
   fbSet('polls/'+ACTIVE+'/'+pollId+'/options/'+uid(),{text:t.trim(),votes:{}});
+  logChange('新增投票選項',t.trim());
 }
 
 /* ── 備份/還原 ── */
@@ -2543,6 +2808,7 @@ function restoreSnapshot(event){
       const label=meta.tripName?`「${meta.tripName}」`:'此旅程';
       const atStr=meta.at?new Date(meta.at).toLocaleString('zh-TW',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}):'';
       appConfirm(`確認還原${label}快照？${atStr?'\n時間：'+atStr:''}\n目前資料將被覆蓋，建議先備份。`,()=>{
+        autoSnapshot('還原快照檔前的備份'); logChange('還原快照檔',meta.tripName||'');
         ['trips','days','items','places','memos','todos','polls','flights'].forEach(k=>{
           if(snap[k]){
             if(!DATA[k])DATA[k]={};
@@ -2616,25 +2882,37 @@ async function doFx(){
   }catch(e){ res.textContent='匯率查詢失敗'; }
 }
 
-/* ── 匯出 PDF ── */
+/* ── 匯出 PDF：直接用「行程頁」的畫面輸出（全部天數展開、隱藏操作按鈕）── */
 function exportPDF(){
-  const trip=DATA.trips[ACTIVE]; const days=sortedBy(DATA.days&&DATA.days[ACTIVE],'order');
-  let h=`<h1 style="font-family:sans-serif">${esc(trip.name)}</h1><div style="color:#555">📍 ${esc(trip.dest||'')} ${trip.startDate?'｜'+esc(trip.startDate)+(trip.endDate?' ~ '+esc(trip.endDate):''):''}</div><hr>`;
-  days.forEach((day,di)=>{
-    const items=sortedBy(DATA.items&&DATA.items[ACTIVE]&&DATA.items[ACTIVE][day._id],'order');
-    h+=`<h2 style="margin:16px 0 6px">${esc(day.label||('第'+(di+1)+'天'))} ${day.date?'<span style=\"font-size:13px;color:#777\">'+esc(day.date)+'</span>':''}</h2>`;
-    if(!items.length){ h+=`<div style="color:#999">（無安排）</div>`; }
-    items.forEach((it,ii)=>{const ty=TYPES[it.type]||TYPES.other;
-      h+=`<div style="margin:6px 0;padding-left:8px;border-left:3px solid #5b52e8">
-        <b>${it.time?esc(it.time)+'　':''}${ty[1]} ${esc(it.name)}</b>
-        ${it.note?`<div style="font-size:12px;color:#555;white-space:pre-wrap">${esc(it.note)}</div>`:''}</div>`;
-      if(ii<items.length-1&&it.transitMin){const md=MODES[it.transitMode]||MODES.transit;h+=`<div style="font-size:11px;color:#999;padding-left:10px">↓ ${md[1]} ${esc(it.transitMin)}分</div>`;}
-    });
+  const trip=ACTIVE&&DATA.trips&&DATA.trips[ACTIVE];
+  if(!trip){ toast('請先選一趟旅程'); return; }
+  const wrap=$('itin-wrap');
+  // 暫存目前的展開狀態，渲染「全部展開」版本後再還原，不影響畫面
+  const savedOpen=Object.assign({},_openDays), savedFl=_flightsOpen, savedAuto=_itinAutoScrolled, savedTarget=_itinScrollTarget;
+  sortedBy(DATA.days&&DATA.days[ACTIVE],'order').forEach(d=>{ _openDays[d._id]=true; });
+  _flightsOpen=true; _itinAutoScrolled=ACTIVE; _itinScrollTarget=null;
+  renderItin();
+  const clone=wrap.cloneNode(true);
+  Object.keys(_openDays).forEach(k=>delete _openDays[k]); Object.assign(_openDays,savedOpen);
+  _flightsOpen=savedFl; _itinAutoScrolled=savedAuto; _itinScrollTarget=savedTarget;
+  renderItin();
+  // 移除只在螢幕上操作用的元素
+  clone.querySelectorAll('button,.item-handle,[onpointerdown],a.mini-link,.day-head>div:last-child,.row-between>div:last-child,script').forEach(n=>n.remove());
+  clone.querySelectorAll('*').forEach(n=>{
+    n.removeAttribute('id');
+    [...n.attributes].forEach(a=>{ if(/^on/i.test(a.name)) n.removeAttribute(a.name); });
   });
-  const memos=Object.keys(DATA.memos&&DATA.memos[ACTIVE]||{}).map(k=>DATA.memos[ACTIVE][k]);
-  if(memos.length){ h+=`<hr><h2>📝 備忘</h2>`; Object.keys(SECT).forEach(sec=>{const ms=memos.filter(m=>m.section===sec);if(ms.length){h+=`<b>${SECT[sec][1]} ${SECT[sec][0]}</b><ul style="margin:4px 0">`+ms.map(m=>`<li>${esc(m.text)}${m.url?' ('+esc(m.url)+')':''}</li>`).join('')+`</ul>`;}}); }
-  $('print-area').innerHTML=h;
-  setTimeout(()=>{ window.print(); },200);
+  clone.removeAttribute('id');
+  const dateTxt=trip.startDate?(trip.startDate.replace(/-/g,'/')+(trip.endDate?' ~ '+trip.endDate.replace(/-/g,'/'):'')):'';
+  const sub=[trip.dest?('📍 '+esc(trip.dest)):'',dateTxt?esc(dateTxt):''].filter(Boolean).join('　｜　');
+  const pa=$('print-area');
+  pa.innerHTML=`<div class="pa-head"><div class="pa-title">${esc(trip.name||'旅程')}</div>${sub?`<div class="pa-sub">${sub}</div>`:''}</div>`;
+  pa.appendChild(clone);
+  const oldTitle=document.title;
+  document.title=(trip.name||'行程')+(trip.startDate?'_'+trip.startDate:''); // 存 PDF 時的預設檔名
+  const restore=()=>{ document.title=oldTitle; window.removeEventListener('afterprint',restore); };
+  window.addEventListener('afterprint',restore);
+  setTimeout(()=>{ window.print(); setTimeout(restore,1500); },250);
 }
 
 
@@ -3170,8 +3448,8 @@ function sbRenderSettings(){
   </div>`;
   return h;
 }
-function sbSaveCurrency(v){ fbSet('trips/'+ACTIVE+'/splitbill/currency',v); toast('已更新幣別'); }
-function sbClearAll(){ appConfirm('確定清除此旅程所有分帳紀錄？此操作無法復原。',()=>{ fbSet('trips/'+ACTIVE+'/splitbill/expenses',null); toast('已清除'); }); }
+function sbSaveCurrency(v){ logChange('更改分帳幣別',v); fbSet('trips/'+ACTIVE+'/splitbill/currency',v); toast('已更新幣別'); }
+function sbClearAll(){ appConfirm('確定清除此旅程所有分帳紀錄？此操作無法復原。',()=>{ autoSnapshot('清除所有分帳'); logChange('清除所有分帳',''); fbSet('trips/'+ACTIVE+'/splitbill/expenses',null); toast('已清除'); }); }
 function sbExportData(){
   const trip=DATA.trips[ACTIVE]; const sb=sbData();
   const date=new Date().toISOString().slice(0,10);
@@ -3189,6 +3467,7 @@ function sbImportData(file){
       const d=JSON.parse(e.target.result);
       if(!d||typeof d!=='object') throw new Error();
       appConfirm('確定要覆蓋此旅程目前的分帳資料？',()=>{
+        autoSnapshot('匯入分帳'); logChange('匯入分帳資料','');
         fbSet('trips/'+ACTIVE+'/splitbill',{currency:d.currency||'NT$',expenses:d.expenses||{}});
         toast('已匯入');
       });
@@ -3417,6 +3696,7 @@ function sbOpenSettle(from,to,amount,cur){
 function sbConfirmSettle(from,to,amount,cur){
   const date=$('sb-settle-date').value||new Date().toISOString().slice(0,10);
   const id=uid();
+  logChange('記錄還款',from+' → '+to);
   fbSet('trips/'+ACTIVE+'/splitbill/expenses/'+id,{type:'settlement',name:from+' 轉帳給 '+to,amount:Math.round(amount),currency:cur||sbCurrency(),date,payer:from,cat:'settlement',splitMode:'equal',splitAmong:[to],splitDetails:[{name:to,amount:Math.round(amount)}],createdAt:Date.now(),updatedBy:ME,updatedAt:Date.now()});
   closeModal(); toast('✓ 已記錄結清付款');
 }
