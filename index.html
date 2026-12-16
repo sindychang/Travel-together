@@ -116,7 +116,9 @@
   .day-badge{color:#fff;font-weight:900;font-size:13px;padding:3px 10px;border-radius:8px}
   .day-date{font-size:11px;color:var(--text-secondary);font-weight:700}
   .item{display:flex;gap:9px;padding:11px 12px;position:relative}
-  .item-handle{flex-shrink:0;width:22px;display:flex;align-items:center;justify-content:center;color:#cbd5e1;cursor:grab;touch-action:none}
+  .item-handle{flex-shrink:0;width:22px;display:flex;align-items:center;justify-content:center;color:#cbd5e1;cursor:grab;touch-action:pan-y;-webkit-touch-callout:none;user-select:none;-webkit-user-select:none}
+  .item.hold-pending{background:rgba(88,135,179,.08);transition:background 1s}
+  .item.hold-pending .item-handle{color:var(--primary)}
   .item-body{flex:1;min-width:0}
   .item-top{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
   .item-name{font-size:15px;font-weight:900;color:var(--text-primary);margin-top:4px;line-height:1.3}
@@ -1552,15 +1554,40 @@ function useMatchedPlace(pid){
 
 /* 拖拉排序（支援跨天移動） */
 let _drag=null;
+/* 手機：長按左側把手約 1 秒才開始拖拉，避免滑動頁面時誤移動；滑鼠維持直接拖拉 */
+let _dragHold=null;
 function dragStart(e,dayId,itId){
+  if(e.pointerType==='mouse'){ _dragBegin(e,dayId,itId); return; }
+  const el=e.target.closest('.item'); if(!el) return;
+  if(_dragHold) _dragHold.cancel();
+  const x0=e.clientX,y0=e.clientY,pid=e.pointerId;
+  const mv=ev=>{ if(Math.abs(ev.clientX-x0)>8||Math.abs(ev.clientY-y0)>8) cancel(); };
+  const cancel=()=>{
+    if(!_dragHold) return; clearTimeout(_dragHold.t); _dragHold=null;
+    el.classList.remove('hold-pending');
+    document.removeEventListener('pointermove',mv); document.removeEventListener('pointerup',cancel); document.removeEventListener('pointercancel',cancel);
+  };
+  el.classList.add('hold-pending');
+  _dragHold={cancel,t:setTimeout(()=>{
+    cancel();
+    if(navigator.vibrate) try{ navigator.vibrate(30); }catch(_){}
+    _dragBegin({target:el,pointerId:pid,preventDefault(){}},dayId,itId);
+  },1000)};
+  document.addEventListener('pointermove',mv); document.addEventListener('pointerup',cancel); document.addEventListener('pointercancel',cancel);
+}
+// 拖拉中鎖住頁面捲動
+document.addEventListener('touchmove',e=>{ if(_drag) e.preventDefault(); },{passive:false});
+document.addEventListener('contextmenu',e=>{ if(e.target.closest&&e.target.closest('.item-handle')) e.preventDefault(); });
+function _dragBegin(e,dayId,itId){
   e.preventDefault();
   const el=e.target.closest('.item'); const container=el.parentNode;
   _drag={el,container,origDayId:dayId,itId};
   el.classList.add('dragging');
-  el.setPointerCapture&&el.setPointerCapture(e.pointerId);
+  try{ el.setPointerCapture&&el.setPointerCapture(e.pointerId); }catch(_){}
   document.body.style.userSelect='none'; document.body.style.webkitUserSelect='none';
   document.addEventListener('pointermove',dragMove);
   document.addEventListener('pointerup',dragEnd,{once:true});
+  document.addEventListener('pointercancel',dragEnd,{once:true});
 }
 function dragMove(e){
   if(!_drag)return;
